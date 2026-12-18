@@ -242,6 +242,51 @@ function health() {
     <p class="muted">Snapshot ${fmtDate(data.snapshot.takenAt)} · Muse ${data.snapshot.museUsedGb}/${data.snapshot.museTotalGb} GB · workspace ${data.snapshot.workspaceFiles.toLocaleString()} ${t("items")} / ${data.snapshot.workspaceGb} GB</p>`;
 }
 
+
+// ---- Auth / join bar (state driven by firebase-sync.js) ----
+// window.__storageAuth = { state: "out" | "needInvite" | "in", email, inviteCode }
+function copyText(text, btn) {
+  const done = () => { const old = btn.textContent; btn.textContent = t("copied"); setTimeout(() => { btn.textContent = old; }, 1600); };
+  if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).then(done).catch(() => {});
+  else {
+    const ta = document.createElement("textarea");
+    ta.value = text; document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); done(); } catch {}
+    ta.remove();
+  }
+}
+function renderAuthBar() {
+  const a = window.__storageAuth || { state: "out", email: "", inviteCode: "" };
+  const show = (id, on) => { const el = $(id); if (el) el.hidden = !on; };
+  $("#joinGuide").textContent = a.state === "needInvite" ? t("needInvite") : t("joinGuide");
+  show("#joinGuide", a.state !== "in");
+  show("#inviteCode", a.state !== "in");
+  show("#loginBtn", a.state === "out");
+  show("#joinBtn", a.state === "needInvite");
+  show("#createSpaceBtn", a.state === "needInvite");
+  show("#copyInviteBtn", a.state === "in" && !!a.inviteCode);
+  show("#copyLinkBtn", a.state === "in");
+  show("#switchBtn", a.state !== "out");
+  show("#logoutBtn", a.state !== "out");
+  $("#loginBtn").textContent = t("login");
+  $("#joinBtn").textContent = t("join");
+  $("#createSpaceBtn").textContent = t("createSpace");
+  $("#copyInviteBtn").textContent = t("copyInvite");
+  $("#copyLinkBtn").textContent = t("copyLink");
+  $("#switchBtn").textContent = t("switchAccount");
+  $("#logoutBtn").textContent = t("logout");
+  $("#syncStatus").textContent = a.state === "in"
+    ? "✓ " + a.email + (a.inviteCode ? " · " + t("inviteLabel") + ": " + a.inviteCode : "")
+    : a.state === "needInvite" ? "✓ " + a.email : t("readonly");
+}
+window.addEventListener("storage-auth", renderAuthBar);
+// Back to the public shell (used on account switch / sign-out so the
+// previous account's inventory never lingers on screen).
+window.__storageResetData = async () => {
+  try { data = await (await fetch("data.json")).json(); } catch {}
+  render();
+};
+
 function render() {
   if (!data) return;
   document.documentElement.lang = lang === "zh" ? "zh-Hant" : lang;
@@ -256,11 +301,17 @@ function render() {
   $("#expandAll").textContent = t("expandAll");
   $("#collapseAll").textContent = t("collapseAll");
   $("#inviteCode").placeholder = t("invitePh");
-  document.querySelectorAll(".langs button").forEach((b) => b.classList.toggle("active", b.dataset.lang === lang));
-  if (!window.__storageUser) {
-    $("#syncStatus").textContent = t("readonly");
-    $("#loginBtn").textContent = t("login");
-  }
+  $("#copyInviteBtn").addEventListener("click", (e) => {
+  const code = window.__storageAuth?.inviteCode;
+  if (code) copyText(code, e.currentTarget);
+});
+$("#copyLinkBtn").addEventListener("click", (e) => {
+  // Site URL only — the invite code is shared separately, never in the URL.
+  copyText(location.origin + location.pathname, e.currentTarget);
+});
+
+document.querySelectorAll(".langs button").forEach((b) => b.classList.toggle("active", b.dataset.lang === lang));
+  renderAuthBar();
   const app = $("#app");
   if (mode === "use") {
     app.innerHTML =

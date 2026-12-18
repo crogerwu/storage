@@ -7,6 +7,12 @@
 // The public data.json is an empty shell with no account names, figures or
 // file names — real data only loads here, after login, for space members.
 // Invite codes are never logged or recorded anywhere else.
+//
+// Accounts: each Google account (owner's A/B/C, family members) is its own
+// Firebase uid and joins the shared space once via the invite code; after
+// that, the session persists (browserLocalPersistence) and the space is
+// restored automatically on load. Switching accounts always shows the
+// Google account chooser (prompt:"select_account").
 const firebaseConfig = {
   apiKey: "AIzaSyCrpjF8mFlvv2xFZPoA_WTrie7b-0NFeGA",
   authDomain: "showcase-d37b9.firebaseapp.com",
@@ -17,6 +23,14 @@ const firebaseConfig = {
 };
 
 const status = (msg) => { const el = document.getElementById("syncStatus"); if (el) el.textContent = msg; };
+// Auth-bar state consumed by app.js renderAuthBar().
+// state: "out" (signed out) | "needInvite" (signed in, not a member yet)
+//        | "in" (signed in and in the shared space)
+function setAuthState(state, email = "", inviteCode = "") {
+  window.__storageAuth = { state, email, inviteCode };
+  window.__storageUser = state === "out" ? null : window.__storageUser;
+  window.dispatchEvent(new Event("storage-auth"));
+}
 
 try {
   const [appMod, authMod, fsMod] = await Promise.all([
@@ -27,10 +41,14 @@ try {
   const app = appMod.initializeApp(firebaseConfig);
   const auth = authMod.getAuth(app);
   const db = fsMod.getFirestore(app);
+  // Persist the session in localStorage so refresh / reopening the PWA
+  // stays signed in (explicit, not left to SDK defaults).
+  try { await authMod.setPersistence(auth, authMod.browserLocalPersistence); } catch {}
   let spaceId = null;
   let unsub = null;
   let unsubInv = null;
   let saveTimer = null;
+  let entering = false;
 
   function newInviteCode() {
     const chars = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -92,66 +110,141 @@ try {
     }, 600);
   };
 
-  async function enterSpace(user) {
-    const profileRef = fsMod.doc(db, "users", user.uid);
-    const profile = await fsMod.getDoc(profileRef);
-    let inviteCode = "";
-    const existingId = profile.exists() && (profile.data().storageSpaceId || profile.data().spaceId);
-    let reused = false;
-    if (existingId) {
-      const space = await fsMod.getDoc(fsMod.doc(db, "spaces", existingId));
-      if (space.exists() && (space.data().members || []).includes(user.uid)) {
-        spaceId = existingId;
-        inviteCode = space.data().inviteCode || "";
-        reused = true;
-        // Record the pointer only; never touch profile.inviteCode here,
-        // it belongs to the existing shared space.
-        if (!profile.data().storageSpaceId)
-          await fsMod.setDoc(profileRef, { storageSpaceId: spaceId }, { merge: true });
+  // mode: "auto" (restore / join if a code is typed, else prompt for one),
+  //       "join" (join with the typed code), "create" (explicit new space).
+  // A signed-in account that is not a member yet is NEVER silently given a
+  // new empty space — it is prompted to enter the invite code once.
+  async function enterSpace(user, mode = "auto") {
+    if (entering) return;
+    entering = true;
+    try {
+      const profileRef = fsMod.doc(db, "users", user.uid);
+      const profile = await fsMod.getDoc(profileRef);
+      let inviteCode = "";
+      const existingId = profile.exists() && (profile.data().storageSpaceId || profile.data().spaceId);
+      let reused = false;
+      if (existingId) {
+        const space = await fsMod.getDoc(fsMod.doc(db, "spaces", existingId));
+        if (space.exists() && (space.data().members || []).includes(user.uid)) {
+          spaceId = existingId;
+          inviteCode = space.data().inviteCode || "";
+          reused = true;
+          // Record the pointer only; never touch profile.inviteCode here,
+          // it belongs to the existing shared space.
+          if (!profile.data().storageSpaceId)
+            await fsMod.setDoc(profileRef, { storageSpaceId: spaceId }, { merge: true });
+        }
       }
-    }
-    if (!reused) {
-      const invite = document.getElementById("inviteCode").value.trim().toUpperCase();
-      if (invite) {
-        const lookup = await fsMod.getDoc(fsMod.doc(db, "invites", invite));
-        if (!lookup.exists()) throw new Error("invite-not-found");
-        spaceId = lookup.data().spaceId;
-        // Rules check users/{uid}.inviteCode when joining a space's members.
-        await fsMod.setDoc(profileRef, { storageSpaceId: spaceId, inviteCode: invite, email: user.email || "" }, { merge: true });
-        await fsMod.updateDoc(fsMod.doc(db, "spaces", spaceId), { members: fsMod.arrayUnion(user.uid) });
-        inviteCode = invite;
-      } else {
-        const ref = fsMod.doc(fsMod.collection(db, "spaces"));
-        spaceId = ref.id;
-        inviteCode = newInviteCode();
-        await fsMod.setDoc(ref, {
-          members: [user.uid], createdBy: user.uid, inviteCode,
-          app: "storage-command-center", createdAt: fsMod.serverTimestamp()
-        });
-        await fsMod.setDoc(fsMod.doc(db, "invites", inviteCode), { spaceId });
-        await fsMod.setDoc(profileRef, { storageSpaceId: spaceId, inviteCode, email: user.email || "" }, { merge: true });
+      if (!reused) {
+        const invite = document.getElementById("inviteCode").value.trim().toUpperCase();
+        if (invite && mode !== "create") {
+          const lookup = await fsMod.getDoc(fsMod.doc(db, "invites", invite));
+          if (!lookup.exists()) throw new Error("invite-not-found");
+          spaceId = lookup.data().spaceId;
+          // Rules check users/{uid}.inviteCode when joining a space's members.
+          await fsMod.setDoc(profileRef, { storageSpaceId: spaceId, inviteCode: invite, email: user.email || "" }, { merge: true });
+          await fsMod.updateDoc(fsMod.doc(db, "spaces", spaceId), { members: fsMod.arrayUnion(user.uid) });
+          inviteCode = invite;
+        } else if (mode === "create") {
+          const ref = fsMod.doc(fsMod.collection(db, "spaces"));
+          spaceId = ref.id;
+          inviteCode = newInviteCode();
+          await fsMod.setDoc(ref, {
+            members: [user.uid], createdBy: user.uid, inviteCode,
+            app: "storage-command-center", createdAt: fsMod.serverTimestamp()
+          });
+          await fsMod.setDoc(fsMod.doc(db, "invites", inviteCode), { spaceId });
+          await fsMod.setDoc(profileRef, { storageSpaceId: spaceId, inviteCode, email: user.email || "" }, { merge: true });
+        } else {
+          // Signed in but not a member: prompt for the invite code once.
+          spaceId = null;
+          window.__storageUser = user;
+          setAuthState("needInvite", user.email || "");
+          document.getElementById("inviteCode").focus();
+          return;
+        }
       }
+      window.__storageUser = user;
+      setAuthState("in", user.email || "", inviteCode);
+      subscribeState();
+    } finally {
+      entering = false;
     }
-    window.__storageUser = user;
-    status("✓ " + (user.email || "") + " · Invite / 邀請碼: " + inviteCode);
-    document.getElementById("loginBtn").textContent = "⏻";
-    subscribeState();
   }
 
-  document.getElementById("loginBtn").addEventListener("click", async () => {
-    if (auth.currentUser && spaceId) { await authMod.signOut(auth); location.reload(); return; }
+  function googleProvider() {
+    const provider = new authMod.GoogleAuthProvider();
+    // Always offer the account chooser so A/B/C (and family) accounts can
+    // actually be picked instead of silently reusing the last one.
+    provider.setCustomParameters({ prompt: "select_account" });
+    return provider;
+  }
+
+  async function signIn() {
     try {
-      const cred = await authMod.signInWithPopup(auth, new authMod.GoogleAuthProvider());
-      await enterSpace(cred.user);
+      const cred = await authMod.signInWithPopup(auth, googleProvider());
+      await enterSpace(cred.user, "auto");
     } catch (e) {
-      status("Sign-in failed: " + (e.code || e.message));
+      if (e.code === "auth/popup-blocked" || e.code === "auth/operation-not-supported-in-this-environment") {
+        // Installed-PWA / in-app browsers often block popups: use redirect.
+        await authMod.signInWithRedirect(auth, googleProvider());
+        return;
+      }
+      if (e.code !== "auth/popup-closed-by-user" && e.code !== "auth/cancelled-popup-request")
+        status("Sign-in failed: " + (e.code || e.message));
     }
+  }
+
+  async function leaveSpace() {
+    if (unsub) { unsub(); unsub = null; }
+    if (unsubInv) { unsubInv(); unsubInv = null; }
+    spaceId = null;
+    window.__storageUser = null;
+    if (window.__storageResetData) await window.__storageResetData();
+  }
+
+  document.getElementById("loginBtn").addEventListener("click", signIn);
+  document.getElementById("joinBtn").addEventListener("click", async () => {
+    if (!auth.currentUser) { await signIn(); return; }
+    try { await enterSpace(auth.currentUser, "join"); }
+    catch (e) { status("Join failed: " + (e.code || e.message)); }
+  });
+  document.getElementById("createSpaceBtn").addEventListener("click", async () => {
+    if (!auth.currentUser) { await signIn(); return; }
+    try { await enterSpace(auth.currentUser, "create"); }
+    catch (e) { status("Create failed: " + (e.code || e.message)); }
+  });
+  // Switch account: sign out, clear the previous account's data from the
+  // screen, then sign in again with the account chooser. The shared space
+  // itself is untouched; the new account joins it once via invite code.
+  document.getElementById("switchBtn").addEventListener("click", async () => {
+    await authMod.signOut(auth);
+    await leaveSpace();
+    setAuthState("out");
+    await signIn();
+  });
+  document.getElementById("logoutBtn").addEventListener("click", async () => {
+    await authMod.signOut(auth);
+    location.reload(); // clear inventory/live state from memory too
   });
 
+  // Complete a redirect sign-in (popup-blocked fallback) on load.
+  try {
+    const cred = await authMod.getRedirectResult(auth);
+    if (cred?.user) await enterSpace(cred.user, "auto");
+  } catch (e) {
+    status("Sign-in failed: " + (e.code || e.message));
+  }
+
+  // Auto-restore: persisted session + space come back without any tap.
   authMod.onAuthStateChanged(auth, async (user) => {
-    if (user && !spaceId) {
-      const profile = await fsMod.getDoc(fsMod.doc(db, "users", user.uid));
-      if (profile.exists() && (profile.data().storageSpaceId || profile.data().spaceId)) await enterSpace(user);
+    if (user) {
+      if (!spaceId && window.__storageAuth?.state !== "needInvite") {
+        try { await enterSpace(user, "auto"); }
+        catch (e) { status("Sign-in failed: " + (e.code || e.message)); }
+      }
+    } else if (!entering) {
+      setAuthState("out");
     }
   });
 } catch (e) {
