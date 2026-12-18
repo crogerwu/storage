@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>儲存指揮中心 · Storage Command Center</title>
+<meta name="theme-color" content="#2e4634">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Serif+TC:wght@600;700&family=Noto+Sans+TC:wght@400;500;700&family=Cormorant+Garamond:wght@600;700&family=Source+Sans+3:wght@400;600;700&family=IBM+Plex+Mono:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="masthead">
+  <div class="emblem" aria-hidden="true">
+    <svg viewBox="0 0 100 100"><g fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round">
+      <path d="M50 18 L50 82"/><path d="M50 30 C38 18 22 14 8 18 C20 26 34 34 50 38"/>
+      <path d="M50 30 C62 18 78 14 92 18 C80 26 66 34 50 38"/>
+      <path d="M50 46 C40 38 28 35 16 38 C26 45 38 50 50 52"/>
+      <path d="M50 46 C60 38 72 35 84 38 C74 45 62 50 50 52"/>
+      <circle cx="50" cy="14" r="4" fill="currentColor"/></g></svg>
+  </div>
+  <div class="mast-text">
+    <div class="unit" id="unit"></div>
+    <h1 id="appTitle"></h1>
+    <div class="motto" id="motto"></div>
+  </div>
+  <div class="langs" role="group" aria-label="Language">
+    <button data-lang="zh">中</button><button data-lang="en">EN</button><button data-lang="de">DE</button><button data-lang="fr">FR</button><button data-lang="fi">FI</button>
+  </div>
+</header>
+
+<div class="syncbar">
+  <span id="syncStatus"></span>
+  <input id="inviteCode" autocomplete="off">
+  <button id="loginBtn" class="btn brass"></button>
+  <button id="installBtn" class="btn ghost" hidden></button>
+</div>
+
+<nav class="modebar">
+  <button id="modeUse" class="mode active"></button>
+  <button id="modeManage" class="mode"></button>
+  <span class="spacer"></span>
+  <button id="expandAll" class="btn ghost small"></button>
+  <button id="collapseAll" class="btn ghost small"></button>
+</nav>
+
+<main id="app"></main>
+<footer id="footer"></footer>
+
+<script type="module" src="app.js"></script>
+<script type="module" src="firebase-sync.js"></script>
+</body>
+</html>

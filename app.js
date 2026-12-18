@@ -1,0 +1,363 @@
+import { T } from "./i18n.js";
+
+let lang = localStorage.getItem("storage-lang") || "zh";
+if (!T[lang]) lang = "zh";
+let mode = localStorage.getItem("storage-mode") || "use";
+let data = null;
+// Live synced state (Firestore) overrides local defaults after login.
+let live = JSON.parse(localStorage.getItem("storage-live") || "null") ||
+  { pickStatus: {}, jobs: [], checkins: {}, placements: [] };
+let ui = { query: "", node: "all", path: "", sort: "name", depth: "L2", checked: new Set(), upload: null };
+
+const $ = (s) => document.querySelector(s);
+const t = (k) => T[lang][k] || T.en[k] || k;
+const esc = (x) => String(x ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmtGb = (gb) => gb == null ? "—" : (gb >= 100 ? gb.toFixed(0) : gb >= 10 ? gb.toFixed(1) : gb.toFixed(2)) + " GB";
+const fmtBytes = (b) => {
+  if (b == null) return "—";
+  if (b >= 1e9) return (b / 1e9).toFixed(2) + " GB";
+  if (b >= 1e6) return (b / 1e6).toFixed(1) + " MB";
+  if (b >= 1e3) return (b / 1e3).toFixed(0) + " KB";
+  return b + " B";
+};
+const fmtDate = (iso) => iso ? new Intl.DateTimeFormat(lang === "zh" ? "zh-Hant" : lang, { dateStyle: "medium" }).format(new Date(iso)) : "—";
+const nodeName = (code) => data.nodes.find((n) => n.code === code)?.name || code;
+
+function persistLive() {
+  localStorage.setItem("storage-live", JSON.stringify(live));
+  if (window.__storageSyncSave) window.__storageSyncSave(live);
+}
+window.__storageSetLive = (state) => { if (state) { live = state; localStorage.setItem("storage-live", JSON.stringify(live)); render(); } };
+// Private inventory (nodes/alerts/picks/files) only ever arrives via
+// Firestore after login, never from the public data.json shell.
+window.__storageSetInventory = (inv) => { if (inv && Array.isArray(inv.nodes)) { data = inv; render(); } };
+async function maybeImportInventory(file) {
+  if (!file || !file.name.toLowerCase().endsWith(".json")) return false;
+  try {
+    const inv = JSON.parse(await file.text());
+    if (!Array.isArray(inv.nodes) || !Array.isArray(inv.files)) return false;
+    window.__storageSetInventory(inv);
+    if (window.__storageSeedInventory) await window.__storageSeedInventory(inv);
+    return true;
+  } catch { return false; }
+}
+
+function dossier(no, title, body, open = true) {
+  return `<details class="dossier" ${open ? "open" : ""}><summary><span class="no">${no}</span>${esc(title)}</summary><div class="body">${body}</div></details>`;
+}
+
+function sitrep() {
+  const used = data.nodes.reduce((s, n) => s + (n.usedGb || 0), 0);
+  const reclaim = data.picks.reduce((s, p) => s + p.reclaimGb, 0);
+  return `<div class="sitrep">
+    <div class="stat"><b>${data.nodes.length}</b><span>${t("nodes")}</span></div>
+    <div class="stat"><b>${fmtGb(used)}</b><span>${t("used")}</span></div>
+    <div class="stat"><b>${data.alerts.length}</b><span>${t("alerts")}</span></div>
+    <div class="stat"><b>${fmtGb(reclaim)}</b><span>${t("reclaimable")}</span></div>
+    <div class="stat"><b>${live.jobs.filter((j) => j.status === "pending").length}</b><span>${t("queue")} · ${t("pending")}</span></div>
+  </div>`;
+}
+
+function searchResults() {
+  const q = ui.query.trim().toLowerCase();
+  if (!q) return "";
+  const files = data.files.filter((f) => f.name.toLowerCase().includes(q));
+  const nodes = data.nodes.filter((n) => (n.name + n.identity).toLowerCase().includes(q));
+  const alerts = data.alerts.filter((a) => (a.title + a.detail).toLowerCase().includes(q));
+  if (!files.length && !nodes.length && !alerts.length) return `<p class="muted">${t("noResults")}</p>`;
+  return [
+    ...nodes.map((n) => `<div class="node"><h3>${esc(n.name)}</h3><p class="muted">${esc(n.identity)} · ${t("conn_" + n.connStatus)} · ${fmtGb(n.usedGb)}</p></div>`),
+    ...files.map((f) => `<div class="node"><h3>${f.kind === "folder" ? "📁" : "📄"} ${esc(f.name)}</h3><p class="muted">${esc(nodeName(f.nodeCode))} · ${fmtBytes(f.sizeBytes)} · <span class="tag">${esc(f.domain)}</span></p></div>`),
+    ...alerts.map((a) => `<div class="alert ${a.kind}"><b>${esc(a.title)}</b><p class="muted">${esc(a.detail)}</p></div>`)
+  ].join("");
+}
+
+function fileBrowser() {
+  let list = data.files.filter((f) =>
+    (ui.node === "all" ? f.parentPath === "" : f.nodeCode === ui.node && f.parentPath === ui.path));
+  const sorters = {
+    name: (a, b) => a.name.localeCompare(b.name),
+    size: (a, b) => (b.sizeBytes || 0) - (a.sizeBytes || 0),
+    date: (a, b) => String(b.modifiedAt || "").localeCompare(String(a.modifiedAt || ""))
+  };
+  list = [...list].sort(sorters[ui.sort]);
+  const crumbs = ui.path ? ui.path.split("/").map((p, i, arr) =>
+    `<button data-crumb="${esc(arr.slice(0, i + 1).join("/"))}">${esc(p)}</button>`).join(" / ") : "";
+  const rows = list.map((f) => `<tr class="${f.kind}">
+    <td ${f.kind === "folder" ? `data-open="${esc(f.path)}" data-node="${esc(f.nodeCode)}"` : ""}>${f.kind === "folder" ? "📁" : f.kind === "mount" ? "🔗" : "📄"} ${esc(f.name)}${f.itemCount != null ? ` <span class="muted">· ${f.itemCount} ${t("items")}</span>` : ""}</td>
+    <td class="mono">${fmtBytes(f.sizeBytes)}</td>
+    <td>${fmtDate(f.modifiedAt)}</td>
+    <td><span class="tag">${esc(f.domain)}</span><span class="muted">${esc(nodeName(f.nodeCode))}</span></td></tr>`).join("");
+  return `<div class="row">
+      <select id="nodeSel"><option value="all">${t("allNodes")}</option>
+      ${data.nodes.map((n) => `<option value="${n.code}" ${ui.node === n.code ? "selected" : ""}>${esc(n.name)}</option>`).join("")}</select>
+      <select id="sortSel">
+        <option value="name" ${ui.sort === "name" ? "selected" : ""}>${t("sortName")}</option>
+        <option value="size" ${ui.sort === "size" ? "selected" : ""}>${t("sortSize")}</option>
+        <option value="date" ${ui.sort === "date" ? "selected" : ""}>${t("sortDate")}</option></select>
+      <span class="crumbs">${ui.path ? `<button data-crumb="">⌂</button> / ${crumbs}` : ""}</span>
+    </div>
+    <table><tr><th>${t("name")}</th><th>${t("size")}</th><th>${t("modified")}</th><th>${t("domain")}</th></tr>${rows || `<tr><td colspan="4" class="muted">${t("noResults")}</td></tr>`}</table>`;
+}
+
+// Rule-based placement advisor (mirrors the Space version).
+function advise(file) {
+  const name = file.name.toLowerCase();
+  const ext = name.split(".").pop();
+  const gb = file.size / 1e9;
+  if (/passport|ausweis|證件|護照|vertrag|contract|合約|steuer|tax/.test(name))
+    return { node: "mega", folder: "證件合約（加密）", reason: t("recSensitive") };
+  if (/life-study|life study|召會|gemeinde|hymn|詩歌|kinderlieder/.test(name))
+    return { node: "church-domain", folder: "召會材料", reason: t("recChurch") };
+  if (/教材|教學|tutorial|worksheet|講義/.test(name))
+    return { node: "commons", folder: "Commons 候選（待核准）", reason: t("recPublic") };
+  if (["mp4", "mov", "mkv", "avi", "webm"].includes(ext))
+    return gb > 1 ? { node: "pcloud", folder: "冷封存/影片", reason: t("recLarge") + " · " + t("recVideo") }
+                  : { node: "dropbox", folder: "Camera Uploads", reason: t("recVideo") };
+  if (["jpg", "jpeg", "png", "heic", "webp", "gif"].includes(ext))
+    return { node: "dropbox", folder: "Camera Uploads", reason: t("recPhoto") };
+  if (["zip", "tar", "gz", "7z", "iso"].includes(ext) && gb > 1)
+    return { node: "pcloud", folder: "冷封存", reason: t("recLarge") };
+  if (["js", "ts", "py", "html", "css", "json", "md"].includes(ext))
+    return { node: "github", folder: "repo", reason: t("recCode") };
+  if (["pdf", "docx", "xlsx", "pptx", "odt", "txt"].includes(ext))
+    return { node: "gdrive-c", folder: "工作文件", reason: t("recDoc") };
+  return { node: "muse", folder: "workspace/user 收件匣", reason: t("recDefault") };
+}
+
+function uploadAdvisor() {
+  const u = ui.upload;
+  let panels = "";
+  if (u) {
+    const rec = advise(u);
+    panels = `<div class="advice">
+      <div class="panel"><h3>🪽 ${t("recommend")}</h3>
+        <p><b>${esc(u.name)}</b> <span class="mono">${fmtBytes(u.size)}</span></p>
+        <p>${t("targetNode")}：<b>${esc(nodeName(rec.node))}</b><br>${t("folder")}：${esc(rec.folder)}</p>
+        <p class="muted">${t("reason")}：${esc(rec.reason)}</p>
+        <button class="btn brass" id="acceptRec">${t("acceptRec")}</button></div>
+      <div class="panel"><h3>${t("manual")}</h3>
+        <p><b>${esc(u.name)}</b> <span class="mono">${fmtBytes(u.size)}</span></p>
+        <div class="row"><label>${t("targetNode")}<br><select id="manualNode">
+          ${data.nodes.map((n) => `<option value="${n.code}" ${n.code === rec.node ? "selected" : ""}>${esc(n.name)}</option>`).join("")}</select></label>
+        <label>${t("folder")}<br><input type="text" id="manualFolder" value="${esc(rec.folder)}"></label></div>
+        <button class="btn" id="addManual">${t("addManual")}</button></div>
+    </div>`;
+  }
+  return `<div class="drop" id="dropZone">${t("dropHere")}<br><span class="muted">${t("chooseFile")}</span>
+    <input type="file" id="fileInput" hidden></div>${panels}`;
+}
+
+function queue() {
+  if (!live.jobs.length) return `<p class="muted">${t("queueEmpty")}</p>`;
+  return live.jobs.map((j) => `<div class="node"><h3>${j.kind === "cleanup" ? "🧹" : "📦"} ${esc(j.title)}</h3>
+    <p class="muted">${esc(j.detail || "")} · <span class="tag ${j.status === "done" ? "ok" : "warn"}">${t(j.status) || j.status}</span>
+    <span class="mono">${fmtDate(j.createdAt)}</span></p></div>`).join("");
+}
+
+function alertsHtml() {
+  return data.alerts.map((a) => `<div class="alert ${a.kind}">
+    <span class="tag ${a.kind === "single_copy" ? "danger" : "warn"}">${t("kind_" + a.kind)}</span>
+    <b>${esc(a.title)}</b> <span class="muted">${esc(nodeName(a.nodeCode))}</span>
+    <p class="muted">${esc(a.detail)}</p></div>`).join("");
+}
+
+function nodesHtml() {
+  return data.nodes.map((n) => {
+    const pct = n.quotaGb && n.usedGb != null ? Math.min(100, n.usedGb / n.quotaGb * 100) : null;
+    const ci = live.checkins[n.code];
+    return `<div class="node"><h3>${esc(n.name)}
+      <span class="tag ${n.connStatus === "connected" ? "ok" : n.connStatus === "legacy" ? "danger" : "warn"}">${t("conn_" + n.connStatus)}</span></h3>
+      <p class="muted">${t("identity")}：${esc(n.identity)}${n.planLabel ? ` · ${t("plan")}：${esc(n.planLabel)}` : ""}
+      ${n.usedGb != null ? ` · ${t("used")} <span class="mono">${fmtGb(n.usedGb)}${n.quotaGb ? " / " + n.quotaGb + " GB" : ""}</span>` : ""}</p>
+      ${pct != null ? `<div class="bar"><i class="${pct > 80 ? "hot" : ""}" style="width:${pct}%"></i></div>` : ""}
+      <p>${esc(n.roleNote)}</p>
+      ${n.nextStep ? `<p class="muted">▸ ${t("nextStep")}：${esc(n.nextStep)}</p>` : ""}
+      ${n.warning ? `<p class="muted">⚠ ${t("warning")}：${esc(n.warning)}</p>` : ""}
+      <div class="row"><button class="btn ghost small" data-checkin="${n.code}">${t("checkin")}</button>
+      ${ci ? `<span class="muted">${t("lastCheckin")}：${fmtDate(ci)}</span>` : ""}</div></div>`;
+  }).join("");
+}
+
+function fabricMap() {
+  const rings = [
+    { r: 150, label: t("wallMaria"), codes: ["commons", "github", "github-a"] },
+    { r: 108, label: t("wallRose"), codes: ["church-domain", "wch", "sharepoint", "gdrive-b"] },
+    { r: 64, label: t("wallSina"), codes: ["muse", "gdrive-c", "gdrive-a", "dropbox", "mega", "pcloud", "onedrive", "icedrive", "zenfone", "redmi", "ext-drive", "nas"] }
+  ];
+  const cx = 190, cy = 175;
+  let svg = `<svg viewBox="0 0 380 350" style="width:100%;max-width:460px;display:block;margin:auto" role="img">`;
+  for (const ring of rings) {
+    svg += `<circle cx="${cx}" cy="${cy}" r="${ring.r}" fill="none" stroke="#b08d4f" stroke-width="1.6" stroke-dasharray="5 4"/>
+      <text x="${cx}" y="${cy - ring.r + 14}" text-anchor="middle" font-size="10.5" fill="#8a6d3b">${esc(ring.label)}</text>`;
+    ring.codes.forEach((code, i) => {
+      const a = (i / ring.codes.length) * Math.PI * 2 - Math.PI / 2;
+      const x = cx + Math.cos(a) * ring.r, y = cy + Math.sin(a) * ring.r;
+      const n = data.nodes.find((v) => v.code === code);
+      const col = n?.connStatus === "connected" ? "#3d7a4a" : n?.connStatus === "legacy" ? "#9c3b2e" : "#b07a2a";
+      svg += `<circle cx="${x}" cy="${y}" r="5" fill="${col}" stroke="#fff" stroke-width="1.4"><title>${esc(n?.name || code)}</title></circle>
+        <text x="${x}" y="${y - 9}" text-anchor="middle" font-size="9.5" fill="currentColor">${esc(code)}</text>`;
+    });
+  }
+  return svg + "</svg>";
+}
+
+// Public shell carries no figures; real levels arrive with the private
+// inventory after login (data.picks carry the amounts).
+const LEVELS = [
+  { id: "L1", gb: null }, { id: "L2", gb: null }, { id: "L3", gb: null }, { id: "L4", gb: null }
+];
+function cleanup() {
+  const layers = LEVELS.map((l) => `<div class="layer ${l.id.toLowerCase()} ${ui.depth === l.id ? "active" : ""}" data-depth="${l.id}">
+    <b>${t("level" + l.id)}</b>${l.gb != null ? `<small>${t("reclaimable")} ≈ ${l.gb} GB</small>` : l.id === "L4" ? `<small>${t("l4note")}</small>` : `<small>${t("login")}</small>`}</div>`).join("");
+  let detail = "";
+  if (ui.depth === "L4") {
+    detail = `<p>${t("l4note")}</p><button class="btn brass" id="enablePolicy">${t("enablePolicy")}</button>`;
+  } else {
+    const picks = data.picks.filter((p) => p.level === ui.depth);
+    const selGb = picks.filter((p) => ui.checked.has(p.code)).reduce((s, p) => s + p.reclaimGb, 0);
+    detail = `<h3>${t("pickList")} · ${ui.depth}</h3>` + (picks.length ? picks.map((p) => {
+      const st = live.pickStatus[p.code] || p.status;
+      return `<label class="pick"><input type="checkbox" data-pick="${p.code}" ${ui.checked.has(p.code) ? "checked" : ""} ${st !== "open" ? "disabled" : ""}>
+        <span><b class="mono">${p.code}</b> ${esc(p.title)}
+        ${st !== "open" ? `<span class="tag ok">${t(st) || st}</span>` : ""}
+        <br><span class="muted">${esc(p.detail)}</span>
+        <br><span class="muted">⚠ ${t("risk")}：${esc(p.risk)}</span></span>
+        <span class="gb">${fmtGb(p.reclaimGb)}</span></label>`;
+    }).join("") + `<div class="row"><b>${t("selected")}：${fmtGb(selGb)}</b>
+      <button class="btn brass" id="approvePicks" ${selGb ? "" : "disabled"}>${t("approvePicks")}</button></div>`
+      : `<p class="muted">${t("noResults")}</p>`);
+  }
+  return `<div class="iceberg">${layers}</div>${detail}`;
+}
+
+function health() {
+  const rows = data.nodes.filter((n) => n.usedGb != null).map((n) => {
+    const pct = n.quotaGb ? Math.min(100, n.usedGb / n.quotaGb * 100) : null;
+    return `<tr><td>${esc(n.name)}</td><td class="mono">${fmtGb(n.usedGb)}${n.quotaGb ? " / " + n.quotaGb + " GB" : ""}</td>
+      <td>${pct != null ? `<div class="bar"><i class="${pct > 80 ? "hot" : ""}" style="width:${pct}%"></i></div>` : "—"}</td>
+      <td><span class="tag ${n.connStatus === "connected" ? "ok" : "warn"}">${t("conn_" + n.connStatus)}</span></td></tr>`;
+  }).join("");
+  return `<table><tr><th>${t("nodes")}</th><th>${t("used")} / ${t("quota")}</th><th></th><th>${t("status")}</th></tr>${rows}</table>
+    <p class="muted">Snapshot ${fmtDate(data.snapshot.takenAt)} · Muse ${data.snapshot.museUsedGb}/${data.snapshot.museTotalGb} GB · workspace ${data.snapshot.workspaceFiles.toLocaleString()} ${t("items")} / ${data.snapshot.workspaceGb} GB</p>`;
+}
+
+function render() {
+  if (!data) return;
+  document.documentElement.lang = lang === "zh" ? "zh-Hant" : lang;
+  $("#unit").textContent = t("unit");
+  $("#appTitle").textContent = t("appTitle");
+  $("#motto").textContent = t("motto");
+  $("#footer").textContent = t("footer");
+  $("#modeUse").textContent = t("use");
+  $("#modeManage").textContent = t("manage");
+  $("#modeUse").classList.toggle("active", mode === "use");
+  $("#modeManage").classList.toggle("active", mode === "manage");
+  $("#expandAll").textContent = t("expandAll");
+  $("#collapseAll").textContent = t("collapseAll");
+  $("#inviteCode").placeholder = t("invitePh");
+  document.querySelectorAll(".langs button").forEach((b) => b.classList.toggle("active", b.dataset.lang === lang));
+  if (!window.__storageUser) {
+    $("#syncStatus").textContent = t("readonly");
+    $("#loginBtn").textContent = t("login");
+  }
+  const app = $("#app");
+  if (mode === "use") {
+    app.innerHTML =
+      dossier("01", t("sitrep"), sitrep()) +
+      dossier("02", t("files"), `<input class="search" id="search" placeholder="${esc(t("searchPh"))}" value="${esc(ui.query)}">
+        <div id="searchOut">${searchResults()}</div>${fileBrowser()}`) +
+      dossier("03", t("upload"), uploadAdvisor()) +
+      dossier("04", t("queue"), queue(), live.jobs.length > 0) +
+      dossier("05", t("alerts"), alertsHtml(), false);
+  } else {
+    app.innerHTML =
+      dossier("01", t("sitrep"), sitrep()) +
+      dossier("02", t("fabric"), fabricMap()) +
+      dossier("03", t("registry"), nodesHtml()) +
+      dossier("04", t("health"), health()) +
+      dossier("05", t("cleanup"), cleanup()) +
+      dossier("06", t("queue"), queue(), live.jobs.length > 0) +
+      dossier("07", t("alerts"), alertsHtml());
+  }
+  bind();
+}
+
+function addJob(kind, title, detail) {
+  live.jobs.unshift({ id: "j" + Date.now(), kind, title, detail, status: "pending", createdAt: new Date().toISOString() });
+  persistLive(); render();
+}
+
+function bind() {
+  const search = $("#search");
+  if (search) search.addEventListener("input", () => { ui.query = search.value; $("#searchOut").innerHTML = searchResults(); });
+  $("#nodeSel")?.addEventListener("change", (e) => { ui.node = e.target.value; ui.path = ""; render(); });
+  $("#sortSel")?.addEventListener("change", (e) => { ui.sort = e.target.value; render(); });
+  document.querySelectorAll("[data-open]").forEach((el) => el.addEventListener("click", () => {
+    ui.node = el.dataset.node; ui.path = el.dataset.open; render();
+  }));
+  document.querySelectorAll("[data-crumb]").forEach((el) => el.addEventListener("click", () => { ui.path = el.dataset.crumb; render(); }));
+  document.querySelectorAll("[data-checkin]").forEach((el) => el.addEventListener("click", () => {
+    live.checkins[el.dataset.checkin] = new Date().toISOString(); persistLive(); render();
+  }));
+  document.querySelectorAll("[data-depth]").forEach((el) => el.addEventListener("click", () => { ui.depth = el.dataset.depth; render(); }));
+  document.querySelectorAll("[data-pick]").forEach((el) => el.addEventListener("change", () => {
+    el.checked ? ui.checked.add(el.dataset.pick) : ui.checked.delete(el.dataset.pick); render();
+  }));
+  $("#approvePicks")?.addEventListener("click", () => {
+    const codes = [...ui.checked];
+    codes.forEach((c) => live.pickStatus[c] = "approved");
+    ui.checked.clear();
+    addJob("cleanup", `${t("cleanupJob")} ${codes.join(", ")}`, codes.map((c) => {
+      const p = data.picks.find((v) => v.code === c); return `${c} ${p.title} (${fmtGb(p.reclaimGb)})`;
+    }).join("；"));
+  });
+  $("#enablePolicy")?.addEventListener("click", () => addJob("cleanup", t("levelL4"), t("l4note")));
+  const dz = $("#dropZone"), fi = $("#fileInput");
+  if (dz && fi) {
+    dz.addEventListener("click", () => fi.click());
+    fi.addEventListener("change", async () => { const f = fi.files[0]; if (!f) return;
+      if (await maybeImportInventory(f)) return;
+      ui.upload = { name: f.name, size: f.size }; render(); });
+    ["dragover", "dragleave", "drop"].forEach((ev) => dz.addEventListener(ev, (e) => {
+      e.preventDefault(); dz.classList.toggle("over", ev === "dragover");
+      if (ev === "drop" && e.dataTransfer.files[0]) {
+        const f = e.dataTransfer.files[0];
+        maybeImportInventory(f).then((done) => { if (!done) { ui.upload = { name: f.name, size: f.size }; render(); } });
+      }
+    }));
+  }
+  $("#acceptRec")?.addEventListener("click", () => {
+    const rec = advise(ui.upload);
+    live.placements.unshift({ file: ui.upload.name, size: ui.upload.size, node: rec.node, folder: rec.folder, via: "recommendation", at: new Date().toISOString() });
+    const u = ui.upload; ui.upload = null;
+    addJob("placement", `${t("placementJob")} ${u.name}`, `→ ${nodeName(rec.node)} / ${rec.folder} · ${fmtBytes(u.size)}`);
+  });
+  $("#addManual")?.addEventListener("click", () => {
+    const node = $("#manualNode").value, folder = $("#manualFolder").value.trim();
+    live.placements.unshift({ file: ui.upload.name, size: ui.upload.size, node, folder, via: "manual", at: new Date().toISOString() });
+    const u = ui.upload; ui.upload = null;
+    addJob("placement", `${t("placementJob")} ${u.name}`, `→ ${nodeName(node)} / ${folder} · ${fmtBytes(u.size)}`);
+  });
+}
+
+document.querySelectorAll(".langs button").forEach((b) => b.addEventListener("click", () => {
+  lang = b.dataset.lang; localStorage.setItem("storage-lang", lang); render();
+}));
+$("#modeUse").addEventListener("click", () => { mode = "use"; localStorage.setItem("storage-mode", mode); render(); });
+$("#modeManage").addEventListener("click", () => { mode = "manage"; localStorage.setItem("storage-mode", mode); render(); });
+$("#expandAll").addEventListener("click", () => document.querySelectorAll("details.dossier").forEach((d) => d.open = true));
+$("#collapseAll").addEventListener("click", () => document.querySelectorAll("details.dossier").forEach((d) => d.open = false));
+
+// Install prompt
+let deferredInstall = null;
+window.addEventListener("beforeinstallprompt", (e) => {
+  e.preventDefault(); deferredInstall = e;
+  const btn = $("#installBtn"); btn.hidden = false; btn.textContent = t("install");
+  btn.onclick = () => { deferredInstall.prompt(); btn.hidden = true; };
+});
+
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+
+fetch("data.json").then((r) => r.json()).then((d) => { data = d; render(); })
+  .catch(() => { $("#app").innerHTML = "<p>data.json load failed</p>"; });
