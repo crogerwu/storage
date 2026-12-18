@@ -2,7 +2,13 @@
 // state. Reuses Firebase project showcase-d37b9 and its existing rules:
 // spaces/{sid}/items/{docId} (members), users/{uid}, invites/{code}.
 // Live state: spaces/{sid}/items/storage-state {type:"storage-state"}.
-// Private inventory (nodes/alerts/picks/files):
+// Private inventory (nodes/alerts/picks/files), primary source:
+// inventory.enc.json in the public repo (AES-256-GCM ciphertext only,
+// published by Muse's sync-inventory.py from the Space export), decrypted
+// in-browser with the key from spaces/{sid}/items/storage-key
+// {type:"storage-key", key:"<base64>"} (members-only by existing rules).
+// Refreshed on every load / tab re-focus, so the PWA always matches the
+// Muse Space without any manual import. Fallback:
 // spaces/{sid}/items/storage-inventory {type:"storage-inventory", json:"..."}.
 // The public data.json is an empty shell with no account names, figures or
 // file names — real data only loads here, after login, for space members.
@@ -49,6 +55,8 @@ try {
   let unsubInv = null;
   let saveTimer = null;
   let entering = false;
+  let encLoaded = false;   // encrypted inventory is authoritative once loaded
+  let syncKeyB64 = null;   // memory only — never localStorage, never logged
 
   function newInviteCode() {
     const chars = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -73,6 +81,9 @@ try {
     unsubInv = fsMod.onSnapshot(
       fsMod.doc(db, "spaces", spaceId, "items", "storage-inventory"),
       (snap) => {
+        // Fallback only: once the encrypted export has loaded it is the
+        // fresher source and must not be overwritten by this snapshot.
+        if (encLoaded) return;
         if (snap.exists() && snap.data().type === "storage-inventory" && window.__storageSetInventory) {
           try { window.__storageSetInventory(JSON.parse(snap.data().json)); } catch {}
         }
@@ -80,6 +91,60 @@ try {
       () => {}
     );
   }
+
+  const b64ToBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+
+  // Primary inventory path: members-only key doc + public ciphertext,
+  // decrypted locally. Runs on entering the space and on tab re-focus,
+  // so a Muse-side sync + push shows up here with no manual step.
+  async function loadEncryptedInventory() {
+    if (!spaceId || !auth.currentUser) return false;
+    try {
+      if (!syncKeyB64) {
+        const keySnap = await fsMod.getDoc(fsMod.doc(db, "spaces", spaceId, "items", "storage-key"));
+        if (!keySnap.exists() || keySnap.data().type !== "storage-key" || !keySnap.data().key) {
+          window.__storageKeyState = "missing";
+          window.dispatchEvent(new Event("storage-key"));
+          return false;
+        }
+        syncKeyB64 = keySnap.data().key;
+      }
+      const res = await fetch("inventory.enc.json?t=" + Date.now(), { cache: "no-store" });
+      if (!res.ok) return false;
+      const enc = await res.json();
+      const key = await crypto.subtle.importKey(
+        "raw", b64ToBytes(syncKeyB64), { name: "AES-GCM" }, false, ["decrypt"]);
+      const plain = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: b64ToBytes(enc.iv) }, key, b64ToBytes(enc.data));
+      const inv = JSON.parse(new TextDecoder().decode(plain));
+      if (!Array.isArray(inv.nodes)) return false;
+      encLoaded = true;
+      window.__storageKeyState = "ok";
+      window.dispatchEvent(new Event("storage-key"));
+      if (window.__storageSetInventory) window.__storageSetInventory(inv);
+      return true;
+    } catch {
+      return false; // Firestore storage-inventory fallback stays in place
+    }
+  }
+  window.__storageReloadInventory = loadEncryptedInventory;
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && spaceId) loadEncryptedInventory();
+  });
+
+  // One-time key seeding (Muse imports the setup file once while signed
+  // in; see sync-inventory.py --setup). Members-only via rules.
+  window.__storageSeedKey = async (keyB64) => {
+    if (!spaceId || !auth.currentUser || !keyB64) return false;
+    await fsMod.setDoc(fsMod.doc(db, "spaces", spaceId, "items", "storage-key"), {
+      type: "storage-key",
+      key: keyB64,
+      updatedBy: auth.currentUser.email || "",
+      updatedAt: fsMod.serverTimestamp()
+    });
+    syncKeyB64 = keyB64;
+    return loadEncryptedInventory();
+  };
 
   // Seed/refresh the private inventory (called when Muse drops the private
   // export into the upload inbox while signed in). Members-only via rules.
@@ -167,6 +232,7 @@ try {
       window.__storageUser = user;
       setAuthState("in", user.email || "", inviteCode);
       subscribeState();
+      loadEncryptedInventory();
     } finally {
       entering = false;
     }
@@ -199,6 +265,9 @@ try {
     if (unsub) { unsub(); unsub = null; }
     if (unsubInv) { unsubInv(); unsubInv = null; }
     spaceId = null;
+    encLoaded = false;
+    syncKeyB64 = null;
+    window.__storageKeyState = "";
     window.__storageUser = null;
     if (window.__storageResetData) await window.__storageResetData();
   }

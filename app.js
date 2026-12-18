@@ -7,7 +7,8 @@ let data = null;
 // Live synced state (Firestore) overrides local defaults after login.
 let live = JSON.parse(localStorage.getItem("storage-live") || "null") ||
   { pickStatus: {}, jobs: [], checkins: {}, placements: [] };
-let ui = { query: "", node: "all", path: "", sort: "name", depth: "L2", checked: new Set(), upload: null };
+let ui = { query: "", node: "all", path: "", sort: "name", depth: "L2", checked: new Set(), upload: null,
+  urlFetch: { url: "", filename: "", error: "" } };
 
 const $ = (s) => document.querySelector(s);
 const t = (k) => T[lang][k] || T.en[k] || k;
@@ -28,16 +29,35 @@ function persistLive() {
   if (window.__storageSyncSave) window.__storageSyncSave(live);
 }
 window.__storageSetLive = (state) => { if (state) { live = state; localStorage.setItem("storage-live", JSON.stringify(live)); render(); } };
-// Private inventory (nodes/alerts/picks/files) only ever arrives via
-// Firestore after login, never from the public data.json shell.
+// Private inventory (nodes/alerts/picks/files) only ever arrives after
+// login — decrypted from the public inventory.enc.json with the
+// members-only Firestore key (primary), or the Firestore
+// storage-inventory doc (fallback) — never from the public data.json shell.
 window.__storageSetInventory = (inv) => { if (inv && Array.isArray(inv.nodes)) { data = inv; render(); } };
+// One-time setup hint when the shared space has no storage-key doc yet;
+// Muse seeds it once via the setup-file import below, then this hides.
+window.addEventListener("storage-key", () => {
+  const el = $("#keyHint");
+  if (!el) return;
+  const missing = window.__storageKeyState === "missing" && window.__storageAuth?.state === "in";
+  el.hidden = !missing;
+  el.textContent = missing ? t("keySetupHint") : "";
+});
 async function maybeImportInventory(file) {
   if (!file || !file.name.toLowerCase().endsWith(".json")) return false;
   try {
     const inv = JSON.parse(await file.text());
-    if (!Array.isArray(inv.nodes) || !Array.isArray(inv.files)) return false;
-    window.__storageSetInventory(inv);
-    if (window.__storageSeedInventory) await window.__storageSeedInventory(inv);
+    const setupKey = typeof inv.setupKey === "string" ? inv.setupKey : "";
+    const hasInventory = Array.isArray(inv.nodes) && Array.isArray(inv.files);
+    if (!hasInventory && !setupKey) return false;
+    if (hasInventory) {
+      const { setupKey: _omit, ...clean } = inv; // key never stored inside inventory doc
+      window.__storageSetInventory(clean);
+      if (window.__storageSeedInventory) await window.__storageSeedInventory(clean);
+    }
+    // Setup file (sync-inventory.py --setup): seed the decryption key
+    // once; from then on the PWA auto-syncs the encrypted export.
+    if (setupKey && window.__storageSeedKey) await window.__storageSeedKey(setupKey);
     return true;
   } catch { return false; }
 }
@@ -145,12 +165,30 @@ function uploadAdvisor() {
     </div>`;
   }
   return `<div class="drop" id="dropZone">${t("dropHere")}<br><span class="muted">${t("chooseFile")}</span>
-    <input type="file" id="fileInput" hidden></div>${panels}`;
+    <input type="file" id="fileInput" hidden></div>${panels}${urlFetchRow()}`;
+}
+
+// 貼連結抓檔： paste a URL, Muse fetches it into the inbox and advises
+// placement. Creates a pending url-fetch job in live state (Firestore
+// synced); the download itself runs Muse-side (fetch-url-jobs.py).
+function urlFetchRow() {
+  const signedIn = window.__storageAuth?.state === "in";
+  const f = ui.urlFetch;
+  return `<div class="urlfetch">
+    <h3>🔗 ${t("urlFetch")}</h3>
+    <div class="row">
+      <input type="url" id="fetchUrl" placeholder="${esc(t("urlPh"))}" value="${esc(f.url)}" ${signedIn ? "" : "disabled"}>
+      <input type="text" id="fetchFilename" placeholder="${esc(t("filenamePh"))}" value="${esc(f.filename)}" ${signedIn ? "" : "disabled"}>
+      <button class="btn brass" id="fetchBtn" ${signedIn ? "" : "disabled"}>${t("fetchBtn")}</button>
+    </div>
+    <p class="muted">${signedIn ? t("urlFetchHint") : t("urlFetchLogin")}</p>
+    ${f.error ? `<p class="muted">⚠ ${esc(f.error)}</p>` : ""}
+  </div>`;
 }
 
 function queue() {
   if (!live.jobs.length) return `<p class="muted">${t("queueEmpty")}</p>`;
-  return live.jobs.map((j) => `<div class="node"><h3>${j.kind === "cleanup" ? "🧹" : "📦"} ${esc(j.title)}</h3>
+  return live.jobs.map((j) => `<div class="node"><h3>${j.kind === "cleanup" ? "🧹" : j.kind === "url-fetch" ? "🔗" : "📦"} ${esc(j.title)}</h3>
     <p class="muted">${esc(j.detail || "")} · <span class="tag ${j.status === "done" ? "ok" : "warn"}">${t(j.status) || j.status}</span>
     <span class="mono">${fmtDate(j.createdAt)}</span></p></div>`).join("");
 }
@@ -390,6 +428,30 @@ function bind() {
     const u = ui.upload; ui.upload = null;
     addJob("placement", `${t("placementJob")} ${u.name}`, `→ ${nodeName(node)} / ${folder} · ${fmtBytes(u.size)}`);
   });
+  // URL fetch ingest: validate http/https only, then queue a pending
+  // url-fetch job; Muse downloads it into the inbox and advises placement.
+  $("#fetchUrl")?.addEventListener("input", (e) => { ui.urlFetch.url = e.target.value; });
+  $("#fetchFilename")?.addEventListener("input", (e) => { ui.urlFetch.filename = e.target.value; });
+  const submitFetch = () => {
+    if (window.__storageAuth?.state !== "in") return;
+    const url = ui.urlFetch.url.trim();
+    const filename = ui.urlFetch.filename.trim();
+    let parsed = null;
+    try { parsed = new URL(url); } catch {}
+    if (!parsed || !["http:", "https:"].includes(parsed.protocol)) {
+      ui.urlFetch.error = t("urlInvalid"); render(); return;
+    }
+    ui.urlFetch = { url: "", filename: "", error: "" };
+    const label = filename || decodeURIComponent(parsed.pathname.split("/").filter(Boolean).pop() || parsed.hostname);
+    live.jobs.unshift({
+      id: "j" + Date.now(), kind: "url-fetch", type: "url-fetch",
+      title: `${t("urlFetchJob")} ${label}`, detail: url,
+      url, filename, status: "pending", createdAt: new Date().toISOString()
+    });
+    persistLive(); render();
+  };
+  $("#fetchBtn")?.addEventListener("click", submitFetch);
+  $("#fetchUrl")?.addEventListener("keydown", (e) => { if (e.key === "Enter") submitFetch(); });
 }
 
 document.querySelectorAll(".langs button").forEach((b) => b.addEventListener("click", () => {

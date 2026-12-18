@@ -1,1 +1,4 @@
 data.private.json
+.sync-key
+storage-setup.private.json
+__pycache__/
