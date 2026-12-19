@@ -3,12 +3,17 @@ import { T } from "./i18n.js";
 let lang = localStorage.getItem("storage-lang") || "zh";
 if (!T[lang]) lang = "zh";
 let mode = localStorage.getItem("storage-mode") || "use";
+// Interface style: "command" (military command center) or "drive"
+// (traditional folder-first file manager, Drive/OneDrive-like).
+let view = localStorage.getItem("storage-view") || "command";
+if (!["command", "drive"].includes(view)) view = "command";
 let data = null;
 // Live synced state (Firestore) overrides local defaults after login.
 let live = JSON.parse(localStorage.getItem("storage-live") || "null") ||
   { pickStatus: {}, jobs: [], checkins: {}, placements: [] };
 let ui = { query: "", node: "all", path: "", sort: "name", depth: "L2", checked: new Set(), upload: null,
-  urlFetch: { url: "", filename: "", error: "" } };
+  urlFetch: { url: "", filename: "", error: "" },
+  drive: { node: "all", path: "", query: "", sort: "name", layout: "list", selected: null } };
 
 const $ = (s) => document.querySelector(s);
 const t = (k) => T[lang][k] || T.en[k] || k;
@@ -281,6 +286,187 @@ function health() {
 }
 
 
+// ---- Traditional Drive-style view (folder-first file manager) ----
+// Same data model as the command center: data.nodes + data.files
+// ({name,kind,nodeCode,path,parentPath,sizeBytes,modifiedAt,domain,itemCount}).
+// Works on the public shell (generic nodes, no files) and after login
+// with the decrypted inventory; nodes without an index say so honestly.
+function nodeGroup(n) {
+  if (n.kind === "brain" || n.code.startsWith("muse")) return "groupMuse";
+  if (["physical", "nas", "device"].includes(n.kind) || n.code.startsWith("station-")) return "groupDevice";
+  if (["commons", "wch", "church-domain"].includes(n.code)) return "groupDomain";
+  return "groupCloud";
+}
+function fileIcon(f) {
+  if (f.kind === "folder") return "📁";
+  if (f.kind === "mount") return "🔗";
+  const ext = (f.name.split(".").pop() || "").toLowerCase();
+  if (["jpg", "jpeg", "png", "heic", "webp", "gif", "svg"].includes(ext)) return "🖼";
+  if (["mp4", "mov", "mkv", "avi", "webm"].includes(ext)) return "🎬";
+  if (["mp3", "wav", "m4a", "flac", "ogg"].includes(ext)) return "🎵";
+  if (ext === "pdf") return "📕";
+  if (["xls", "xlsx", "csv", "ods"].includes(ext)) return "📊";
+  if (["ppt", "pptx", "odp"].includes(ext)) return "📽";
+  if (["zip", "tar", "gz", "7z", "iso", "rar"].includes(ext)) return "🗜";
+  if (["js", "ts", "py", "html", "css", "json", "md", "sh"].includes(ext)) return "💻";
+  return "📄";
+}
+// Entries for the current drive location. Explicit index rows plus
+// folders derived from deeper paths (so a node whose index only lists
+// files still shows a folder tree).
+function driveEntries() {
+  const d = ui.drive;
+  const q = d.query.trim().toLowerCase();
+  let list;
+  if (q) {
+    list = data.files.filter((f) =>
+      (d.node === "all" || f.nodeCode === d.node) &&
+      (f.name + " " + (f.path || "")).toLowerCase().includes(q));
+  } else if (d.node === "all") {
+    list = data.files.filter((f) => (f.parentPath || "") === "");
+    const seen = new Set(list.map((f) => f.nodeCode + "|" + f.path));
+    for (const f of data.files) {
+      const p = f.parentPath || "";
+      if (!p) continue;
+      const child = p.split("/")[0];
+      const key = f.nodeCode + "|" + child;
+      if (!seen.has(key)) {
+        seen.add(key);
+        list.push({ name: child, kind: "folder", nodeCode: f.nodeCode,
+          path: child, parentPath: "", sizeBytes: null, modifiedAt: null, domain: f.domain || "" });
+      }
+    }
+  } else {
+    const mine = data.files.filter((f) => f.nodeCode === d.node);
+    list = mine.filter((f) => (f.parentPath || "") === d.path);
+    const seen = new Set(list.map((f) => f.path));
+    const prefix = d.path ? d.path + "/" : "";
+    for (const f of mine) {
+      const p = f.parentPath || "";
+      if (p === d.path || !p.startsWith(prefix)) continue;
+      const child = prefix + p.slice(prefix.length).split("/")[0];
+      if (!seen.has(child)) {
+        seen.add(child);
+        list.push({ name: child.split("/").pop(), kind: "folder", nodeCode: d.node,
+          path: child, parentPath: d.path, sizeBytes: null, modifiedAt: null, domain: f.domain || "" });
+      }
+    }
+  }
+  const sorters = {
+    name: (a, b) => (a.kind === "folder" ? 0 : 1) - (b.kind === "folder" ? 0 : 1) || a.name.localeCompare(b.name),
+    size: (a, b) => (b.sizeBytes || 0) - (a.sizeBytes || 0),
+    date: (a, b) => String(b.modifiedAt || "").localeCompare(String(a.modifiedAt || ""))
+  };
+  return [...list].sort(sorters[d.sort]);
+}
+function driveDetail() {
+  const d = ui.drive;
+  if (!d.selected) return "";
+  const f = data.files.find((v) => v.nodeCode === d.selected.node && v.path === d.selected.path);
+  if (!f) return "";
+  const rec = f.kind === "folder" ? null : advise({ name: f.name, size: f.sizeBytes || 0 });
+  return `<aside class="drive-detail">
+    <div class="row"><b>${fileIcon(f)} ${esc(f.name)}</b><span class="spacer"></span>
+      <button class="btn ghost small" id="driveCloseDetail">${t("close")}</button></div>
+    <p class="muted">${t("detail")}</p>
+    <table>
+      <tr><td>${t("path")}</td><td class="mono">${esc(f.path || f.name)}</td></tr>
+      <tr><td>${t("nodes")}</td><td>${esc(nodeName(f.nodeCode))}</td></tr>
+      <tr><td>${t("size")}</td><td class="mono">${fmtBytes(f.sizeBytes)}${f.itemCount != null ? ` · ${f.itemCount} ${t("items")}` : ""}</td></tr>
+      <tr><td>${t("modified")}</td><td>${fmtDate(f.modifiedAt)}</td></tr>
+      ${f.domain ? `<tr><td>${t("domain")}</td><td><span class="tag">${esc(f.domain)}</span></td></tr>` : ""}
+    </table>
+    ${rec ? `<p class="muted">🪽 ${t("placementAdvice")}：<b>${esc(nodeName(rec.node))}</b> / ${esc(rec.folder)}<br>${t("reason")}：${esc(rec.reason)}</p>` : ""}
+  </aside>`;
+}
+function driveMain() {
+  const d = ui.drive;
+  const crumbs = d.path ? d.path.split("/").map((p, i, arr) =>
+    `<button data-dcrumb="${esc(arr.slice(0, i + 1).join("/"))}">${esc(p)}</button>`).join(" / ") : "";
+  const rootLabel = d.node === "all" ? t("allNodes") : nodeName(d.node);
+  const list = driveEntries();
+  const nodeHasIndex = d.node === "all"
+    ? data.files.length > 0
+    : data.files.some((f) => f.nodeCode === d.node);
+  let body;
+  if (!list.length) {
+    body = `<div class="drive-empty">${d.query.trim() ? t("noResults") : nodeHasIndex ? t("emptyFolder") : "🗂 " + t("noIndex")}</div>`;
+  } else if (d.layout === "grid") {
+    body = `<div class="drive-grid">${list.map((f) => `
+      <button class="drive-card" data-dopen="${esc(f.path)}" data-dnode="${esc(f.nodeCode)}" data-dkind="${esc(f.kind)}">
+        <span class="drive-icon">${fileIcon(f)}</span>
+        <span class="drive-cardname">${esc(f.name)}</span>
+        <span class="muted">${fmtBytes(f.sizeBytes)} · ${esc(nodeName(f.nodeCode))}</span>
+      </button>`).join("")}</div>`;
+  } else {
+    body = `<table class="drive-table"><tr><th>${t("name")}</th><th>${t("size")}</th><th>${t("modified")}</th><th>${t("nodes")}</th></tr>
+      ${list.map((f) => `<tr>
+        <td><button class="drive-name" data-dopen="${esc(f.path)}" data-dnode="${esc(f.nodeCode)}" data-dkind="${esc(f.kind)}">${fileIcon(f)} ${esc(f.name)}${f.itemCount != null ? ` <span class="muted">· ${f.itemCount} ${t("items")}</span>` : ""}</button></td>
+        <td class="mono">${fmtBytes(f.sizeBytes)}</td>
+        <td>${fmtDate(f.modifiedAt)}</td>
+        <td><span class="tag">${esc(nodeName(f.nodeCode))}</span>${f.domain ? `<span class="tag">${esc(f.domain)}</span>` : ""}</td></tr>`).join("")}
+      </table>`;
+  }
+  return `<div class="crumbs drive-crumbs"><button data-dcrumb="">⌂ ${esc(rootLabel)}</button>${crumbs ? " / " + crumbs : ""}</div>
+    ${body}${driveDetail()}`;
+}
+function driveView() {
+  const d = ui.drive;
+  const groups = ["groupMuse", "groupCloud", "groupDevice", "groupDomain"];
+  const sidebar = `<aside class="drive-side">
+    <button class="drive-node ${d.node === "all" ? "active" : ""}" data-dnode-sel="all">🗂 ${t("allNodes")}
+      <span class="muted">${data.files.length} ${t("items")}</span></button>
+    ${groups.map((g) => {
+      const ns = data.nodes.filter((n) => nodeGroup(n) === g);
+      if (!ns.length) return "";
+      return `<div class="drive-group">${t(g)}</div>` + ns.map((n) => {
+        const count = data.files.filter((f) => f.nodeCode === n.code).length;
+        return `<button class="drive-node ${d.node === n.code ? "active" : ""}" data-dnode-sel="${esc(n.code)}">
+          <span>${esc(n.name)}</span>
+          <span class="muted">${count ? count + " " + t("items") : t("noIndex")}${n.usedGb != null ? " · " + fmtGb(n.usedGb) + (n.quotaGb ? " / " + n.quotaGb + " GB" : "") : ""}</span>
+        </button>`;
+      }).join("");
+    }).join("")}
+  </aside>`;
+  return `<section class="drive">
+    ${sidebar}
+    <div class="drive-content">
+      <div class="drive-toolbar">
+        <input class="search" id="driveSearch" placeholder="${esc(t("driveSearchPh"))}" value="${esc(d.query)}">
+        <select id="driveSort">
+          <option value="name" ${d.sort === "name" ? "selected" : ""}>${t("sortName")}</option>
+          <option value="size" ${d.sort === "size" ? "selected" : ""}>${t("sortSize")}</option>
+          <option value="date" ${d.sort === "date" ? "selected" : ""}>${t("sortDate")}</option></select>
+        <button class="btn ghost small ${d.layout === "list" ? "on" : ""}" id="driveListBtn">☰ ${t("listView")}</button>
+        <button class="btn ghost small ${d.layout === "grid" ? "on" : ""}" id="driveGridBtn">▦ ${t("gridView")}</button>
+      </div>
+      <div id="driveMain">${driveMain()}</div>
+    </div>
+  </section>`;
+}
+function refreshDriveMain() {
+  const el = $("#driveMain");
+  if (el) { el.innerHTML = driveMain(); bindDrive(); }
+}
+function bindDrive() {
+  document.querySelectorAll("[data-dnode-sel]").forEach((el) => el.addEventListener("click", () => {
+    ui.drive.node = el.dataset.dnodeSel; ui.drive.path = ""; ui.drive.selected = null; render();
+  }));
+  document.querySelectorAll("[data-dcrumb]").forEach((el) => el.addEventListener("click", () => {
+    ui.drive.path = el.dataset.dcrumb; ui.drive.selected = null; refreshDriveMain();
+  }));
+  document.querySelectorAll("[data-dopen]").forEach((el) => el.addEventListener("click", () => {
+    if (el.dataset.dkind === "folder") {
+      ui.drive.node = el.dataset.dnode; ui.drive.path = el.dataset.dopen;
+      ui.drive.query = ""; ui.drive.selected = null; render();
+    } else {
+      ui.drive.selected = { node: el.dataset.dnode, path: el.dataset.dopen };
+      refreshDriveMain();
+    }
+  }));
+  $("#driveCloseDetail")?.addEventListener("click", () => { ui.drive.selected = null; refreshDriveMain(); });
+}
+
 // ---- Auth / join bar (state driven by firebase-sync.js) ----
 // window.__storageAuth = { state: "out" | "needInvite" | "in", email, inviteCode }
 function copyText(text, btn) {
@@ -339,19 +525,23 @@ function render() {
   $("#expandAll").textContent = t("expandAll");
   $("#collapseAll").textContent = t("collapseAll");
   $("#inviteCode").placeholder = t("invitePh");
-  $("#copyInviteBtn").addEventListener("click", (e) => {
-  const code = window.__storageAuth?.inviteCode;
-  if (code) copyText(code, e.currentTarget);
-});
-$("#copyLinkBtn").addEventListener("click", (e) => {
-  // Site URL only — the invite code is shared separately, never in the URL.
-  copyText(location.origin + location.pathname, e.currentTarget);
-});
-
-document.querySelectorAll(".langs button").forEach((b) => b.classList.toggle("active", b.dataset.lang === lang));
+  $("#viewCommand").textContent = t("viewCommand");
+  $("#viewDrive").textContent = t("viewDrive");
+  $("#viewCommand").classList.toggle("active", view === "command");
+  $("#viewDrive").classList.toggle("active", view === "drive");
+  const inDrive = view === "drive";
+  $("#modeUse").hidden = inDrive;
+  $("#modeManage").hidden = inDrive;
+  $("#expandAll").hidden = inDrive;
+  $("#collapseAll").hidden = inDrive;
+  document.querySelector(".viewsep").hidden = inDrive;
+  document.querySelectorAll(".langs button").forEach((b) => b.classList.toggle("active", b.dataset.lang === lang));
   renderAuthBar();
   const app = $("#app");
-  if (mode === "use") {
+  app.classList.toggle("drive-mode", inDrive);
+  if (inDrive) {
+    app.innerHTML = driveView();
+  } else if (mode === "use") {
     app.innerHTML =
       dossier("01", t("sitrep"), sitrep()) +
       dossier("02", t("files"), `<input class="search" id="search" placeholder="${esc(t("searchPh"))}" value="${esc(ui.query)}">
@@ -378,6 +568,14 @@ function addJob(kind, title, detail) {
 }
 
 function bind() {
+  if (view === "drive") {
+    bindDrive();
+    $("#driveSearch")?.addEventListener("input", (e) => { ui.drive.query = e.target.value; refreshDriveMain(); });
+    $("#driveSort")?.addEventListener("change", (e) => { ui.drive.sort = e.target.value; refreshDriveMain(); });
+    $("#driveListBtn")?.addEventListener("click", () => { ui.drive.layout = "list"; render(); });
+    $("#driveGridBtn")?.addEventListener("click", () => { ui.drive.layout = "grid"; render(); });
+    return;
+  }
   const search = $("#search");
   if (search) search.addEventListener("input", () => { ui.query = search.value; $("#searchOut").innerHTML = searchResults(); });
   $("#nodeSel")?.addEventListener("change", (e) => { ui.node = e.target.value; ui.path = ""; render(); });
@@ -457,6 +655,16 @@ function bind() {
 document.querySelectorAll(".langs button").forEach((b) => b.addEventListener("click", () => {
   lang = b.dataset.lang; localStorage.setItem("storage-lang", lang); render();
 }));
+$("#viewCommand").addEventListener("click", () => { view = "command"; localStorage.setItem("storage-view", view); render(); });
+$("#viewDrive").addEventListener("click", () => { view = "drive"; localStorage.setItem("storage-view", view); render(); });
+$("#copyInviteBtn").addEventListener("click", (e) => {
+  const code = window.__storageAuth?.inviteCode;
+  if (code) copyText(code, e.currentTarget);
+});
+$("#copyLinkBtn").addEventListener("click", (e) => {
+  // Site URL only — the invite code is shared separately, never in the URL.
+  copyText(location.origin + location.pathname, e.currentTarget);
+});
 $("#modeUse").addEventListener("click", () => { mode = "use"; localStorage.setItem("storage-mode", mode); render(); });
 $("#modeManage").addEventListener("click", () => { mode = "manage"; localStorage.setItem("storage-mode", mode); render(); });
 $("#expandAll").addEventListener("click", () => document.querySelectorAll("details.dossier").forEach((d) => d.open = true));

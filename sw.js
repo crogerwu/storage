@@ -1,5 +1,5 @@
 // App-shell + data.json cache for offline use. Relative paths: works under /storage/.
-const CACHE = "storage-command-v5";
+const CACHE = "storage-command-v6";
 const SHELL = [
   ".", "index.html", "styles.css", "app.js", "i18n.js", "firebase-sync.js",
   "data.json", "manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png"
